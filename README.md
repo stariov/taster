@@ -28,6 +28,8 @@ Run these on the computer the keyboard is plugged into, in this folder:
 sudo sh -c 'install -m 644 70-taster.rules /etc/udev/rules.d/ && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --action=change'
 ```
 
+If this setup is useful to you, please ⭐ star the project. Would make me happy.
+
 The second command installs a permission rule so Taster can talk to the keyboard without sudo. It's
 the only step that needs sudo. If Taster can't reach the keyboard afterwards, unplug it and plug it back in once.
 
