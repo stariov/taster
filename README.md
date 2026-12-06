@@ -1,98 +1,127 @@
 # Taster
 
-A keyboard configurator for keyboards with VIA-compatible firmware (QMK), such as the Keychron Q3.
-It works like the VIA web app, but runs locally and needs nothing besides Python 3.
+A keyboard configurator for Linux, for keyboards with VIA-compatible firmware (QMK), such as the
+Keychron Q3. It does what the VIA web app does, but runs on your own computer and needs nothing
+besides Python 3 and a browser.
 
-What you can do with it:
+![Taster's Keymap tab: a Keychron Q3 drawn as clickable keys, with the key picker below](docs/screenshot.webp)
 
-- **Keymap:** change what every key does, on every layer. That includes the knob (press, turn
-  left, turn right), shortcuts like Ctrl+C, keys that tap one thing and hold another,
-  layer keys, media keys and mouse keys. Undo is Ctrl+Z.
-- **Lighting:** presets, brightness, effect, speed and color. Changes are a live preview until you click Save.
+- **Keymap:** change what every key does, on every layer, including the knob (press, turn left,
+  turn right). Shortcuts like Ctrl+C, tap-or-hold keys, layer keys, media and mouse keys. Ctrl+Z undoes.
+- **Lighting:** presets, brightness, effect, speed and color, shown live on the keyboard until you save.
 - **Macros:** keys that type text or press key sequences.
-- **Key tester:** shows every switch that works, read straight from the keyboard.
-- **Settings:** save or load a backup file, reset the keymap to the factory default, and see
-  keyboard info.
+- **Key tester:** shows which switches work, read straight from the keyboard.
+- **Firmware:** installs new firmware step by step, with a backup before and your settings put back after.
+- **Settings:** backup to a file and restore, factory reset of the keymap, keyboard details.
 
-All changes are stored on the keyboard itself, so they keep working on any computer and with
-Taster closed.
+Everything is stored on the keyboard itself, so it keeps working on any computer, with Taster closed.
 
 ## Install
 
-Run this on the computer the keyboard is plugged into (not inside a container), from this folder:
+Run these on the computer the keyboard is plugged into, in this folder:
 
 ```sh
 ./install.sh
 ```
 
-Then install the permission rule, once (this is the only step that needs sudo; run it in this folder):
-
 ```sh
 sudo sh -c 'install -m 644 70-taster.rules /etc/udev/rules.d/ && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --action=change'
 ```
 
-Then start **Taster** from
-the app menu, or run `taster` in a terminal. It opens in a Chromium, Chrome or Brave app window
-if one of those browsers is installed, and otherwise in your default browser. Taster stops by
+The second command installs a permission rule so Taster can talk to the keyboard without sudo. It's
+the only step that needs sudo. If Taster can't reach the keyboard afterwards, unplug it and plug it back in once.
+
+Only if you want to install firmware with Taster:
+
+```sh
+sudo apt install dfu-util
+```
+
+Then start **Taster** from the app menu, or run `taster` in a terminal. It opens in a Chromium,
+Chrome or Brave app window if one is installed, otherwise in your default browser, and stops by
 itself shortly after you close the window.
 
-If the keyboard was plugged in when you ran the sudo command and Taster cannot reach it, unplug it and plug it back in once.
+To update Taster, run `./install.sh` again.
+
+## Installing firmware
+
+The Firmware tab guides you through five steps:
+
+1. **Choose:** pick the firmware file (`.bin`, or a `.zip` with one `.bin` inside). For known
+   keyboards Taster links to the maker's download page; it never downloads anything itself.
+   It checks the file before anything happens:
+   - matches a checksum in Taster's list (`taster/firmware.json`): the official file;
+   - contains your keyboard's USB ID: made for your keyboard;
+   - names another keyboard, or isn't for an STM32 chip: blocked;
+   - says nothing about its keyboard: you confirm that it's the right one.
+2. **Prepare:** saves a backup to your Downloads folder and checks that `dfu-util` and the
+   permission rule are installed.
+3. **Update mode:** restarts the keyboard into firmware-update mode, or shows how to use its reset
+   button if the firmware can't do that.
+4. **Install:** `dfu-util` writes the firmware (a few seconds).
+5. **Done:** offers to put your keymap, knob, macros and lighting back. If the new firmware numbers
+   keys differently (VIA protocol 10, 11 and 12 do), Taster converts them.
+
+An interrupted install can't break the keyboard: the update mode is built into the chip. Start
+Taster while the keyboard waits in update mode, and it offers to install again.
+
+Only STM32 keyboards (such as the Keychron Q series) are supported.
 
 ## Uninstall
 
 ```sh
 taster --uninstall        # or ./uninstall.sh in this folder
-```
-
-and remove the permission rule (the only step that needs sudo):
-
-```sh
 sudo sh -c 'rm -f /etc/udev/rules.d/70-taster.rules && udevadm control --reload-rules'
 ```
 
-Together they remove everything the installer and the rule command created, plus anything Taster created while running:
+That removes everything the installer, the rule command and Taster itself created:
 
 | What | Where |
 |---|---|
-| Program | `~/.local/share/taster/` (this also holds the install record) |
+| Program and install record | `~/.local/share/taster/` |
 | Command | `~/.local/bin/taster` |
-| PATH lines (only if `~/.local/bin` was not on PATH) | a marked 3-line block in `~/.bashrc` (or `~/.zshrc`) |
+| PATH lines (only if `~/.local/bin` wasn't on PATH) | a marked block in `~/.bashrc` (or `~/.zshrc`) |
 | App-menu entry | `~/.local/share/applications/taster.desktop` |
-| Permission rule (root, via the sudo command) | `/etc/udev/rules.d/70-taster.rules` |
-| Layout files you loaded | `~/.config/taster/` (only exists if you loaded one) |
-| Folders that did not exist before | removed again if they are empty |
+| Permission rule | `/etc/udev/rules.d/70-taster.rules` |
+| Layout files you loaded | `~/.config/taster/` |
+| Folders that didn't exist before | removed again if empty |
 
-Backup files you saved yourself are not touched. The keyboard keeps its settings. Access that
-was already granted to the keyboard ends at the next replug or reboot.
+Backup files you saved and `dfu-util` stay. The keyboard keeps its settings.
 
 ## Notes
 
-- **Permission rule:** it matches only the VIA configuration interface (HID usage page 0xFF60,
-  usage 0x61), and only for the logged-in user. The keyboard's typing interfaces are not opened up.
-- **Layout files:** Taster has the Keychron Q3 ANSI Knob layout built in (`definitions/`). For
-  another keyboard, load its VIA definition (.json, or the .zip from Keychron's site) when Taster
-  asks for it.
+- **Permission rule:** it only opens the keyboard's VIA configuration interface (HID usage page
+  0xFF60, usage 0x61) to the logged-in user, not the interfaces you type with. It also covers STM32
+  chips in firmware-update mode (USB ID `0483:df11`), which a keyboard only is while it waits for
+  new firmware.
+- **Other keyboards:** the Keychron Q3 ANSI Knob layout is built in. For another keyboard, load its
+  VIA definition (`.json`, or the `.zip` from Keychron's site) when Taster asks. Only the Q3 has been tested.
 - **Macros:** typed text uses the US layout and plain ASCII. Macro steps can use basic keys and
   modifiers, but not layer keys or other special keys.
-- **Security:** the local server listens only on 127.0.0.1. It needs a random per-session key and
-  rejects requests from other web pages.
+- **Security:** the local server listens only on 127.0.0.1, needs a random key per session and
+  rejects requests from other web pages. Taster has no network code.
 
 ## Development
 
-Try it without a keyboard, using a simulated Q3:
+Try it without a keyboard, with a simulated Q3:
 
 ```sh
 TASTER_FAKE=tests/fake_device.py python3 -B taster/taster.py
 ```
 
-Layout: `taster/taster.py` is the server and the hidraw access (Python standard library only).
-`taster/web/` holds the interface: `via.js` (protocol), `keycodes.js` (keycode tables per VIA
-protocol version), `kle.js` (layout parser), `app.js` (UI). Keycode numbers and the lighting menus
-come from the VIA project (the-via/app, the-via/reader).
+Automated tests drive headless Chromium against the simulated keyboard, e.g.
+`cd tests && python3 cdp.py smoke.py` (also `firmware.py`, `tour.py` for screenshots of every tab,
+`perf.py` for CPU use and scrolling speed).
 
-Status: tested on a real Keychron Q3 ANSI Knob (firmware v1.7, VIA protocol 11) with every tab,
-and against the simulated keyboard with headless Chromium. Other keyboards should work with their
-VIA definition, but have not been tested.
+- `taster/taster.py`: local server, keyboard access over hidraw, firmware install (runs `dfu-util`).
+  Python standard library only.
+- `taster/firmware.json`: known firmware, links and checksums only.
+- `taster/web/`: the interface in plain JavaScript, no build step. `via.js` (protocol),
+  `keycodes.js` (keycode tables per VIA protocol version), `kle.js` (layout parser), `menus.js`
+  (lighting menus), `app.js` (everything else).
+
+Tested on a real Keychron Q3 ANSI Knob (firmware v1.7, VIA protocol 11) with every tab except
+Firmware, which so far is tested only against a simulated update mode.
 
 ## How it was made
 
@@ -103,7 +132,7 @@ should do and how it should look, and tested it on my own keyboard.
 
 GPL-3.0, see `LICENSE`. Taster uses keycode tables and lighting menus from the VIA project
 (the-via/app, the-via/reader), which are GPL-3.0. The bundled Keychron Q3 layout
-(`taster/definitions/3434_0121.json`) is the keyboard's VIA definition, as published in
-the-via/keyboards (GPL-3.0).
+(`taster/definitions/3434_0121.json`) is the keyboard's VIA definition from the-via/keyboards
+(GPL-3.0).
 
 Taster is not affiliated with Keychron or the VIA project.

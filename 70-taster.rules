@@ -2,3 +2,6 @@
 # Matches only the VIA configuration interface (HID usage page 0xFF60, usage 0x61), not the typing interfaces.
 # Install/remove: see README.md (one sudo command each)
 SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ACTION!="remove", PROGRAM="/usr/bin/env LC_ALL=C /usr/bin/grep -qaP \x06\x60\xff\x09\x61 /sys%p/device/report_descriptor", TAG+="uaccess"
+# Firmware-update mode of STM32 keyboards (the chip's built-in DFU bootloader, USB 0483:df11), for the Firmware tab.
+# A keyboard only has this ID while it waits for new firmware.
+SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="df11", TAG+="uaccess"

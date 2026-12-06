@@ -22,6 +22,7 @@ const S = {
   kc: null, layout: null, optionLabels: [], options: [], layer: 0,
   sel: null, undo: [], pickerCat: "basic", macros: null, macroInfo: {count: 0, size: 0},
   menus: [], tab: "keymap", firmware: null, connecting: false,
+  dfu: [], dfuUtil: false, ruleDfu: false,  // keyboards in firmware-update mode, and what installing needs
 };
 
 // ------------------------------------------------------------------ small UI helpers
@@ -72,19 +73,186 @@ function handleError(e) {
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { handleError(e); } };
 
+// ------------------------------------------------------------------ look: liquid glass
+// Glass like Apple's: a clear rim that bends the backdrop like a lens, and a frosted middle. Done with an SVG filter
+// per element size, used in backdrop-filter. The map image holds the bend (red = x, green = y, pulling content in
+// from further inside, so nothing outside the element is sampled) and the rim mask (blue). Only Chromium supports
+// SVG filters in backdrop-filter; other browsers keep the plain frosted glass from the CSS.
+const GLASS = {on: !!window.chrome && typeof ResizeObserver === "function", svg: null, ro: null, filters: new Map(), n: 0};
+function glassMap(w, h, r, band) {
+  const k = 0.5, cw = Math.max(2, Math.round(w * k)), ch = Math.max(2, Math.round(h * k));  // half resolution is plenty
+  const c = el("canvas", {width: cw, height: ch});
+  const ctx = c.getContext("2d"), img = ctx.createImageData(cw, ch), d = img.data;
+  const hw = w / 2, hh = h / 2;
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      // rounded-rectangle distance field: how far inside the rim, and which way is outward
+      const px = (x + 0.5) / k - hw, py = (y + 0.5) / k - hh;
+      const qx = Math.abs(px) - (hw - r), qy = Math.abs(py) - (hh - r);
+      let nx, ny, dist;
+      if (qx > 0 && qy > 0) {
+        const l = Math.hypot(qx, qy);
+        nx = (qx / l) * Math.sign(px); ny = (qy / l) * Math.sign(py); dist = r - l;
+      } else if (qx > qy) { nx = Math.sign(px); ny = 0; dist = r - qx; } else { nx = 0; ny = Math.sign(py); dist = r - qy; }
+      const t = Math.max(0, 1 - dist / band), s = t * t;  // strongest at the rim, nothing in the middle
+      const i = (y * cw + x) * 4;
+      d[i] = 128 - nx * s * 127; d[i + 1] = 128 - ny * s * 127; d[i + 2] = 255 * t * t * (3 - 2 * t); d[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return c.toDataURL();
+}
+function glassFilter(w, h, r, band, blur) {
+  const key = `${w}x${h}x${r}x${band}x${blur}`;
+  if (GLASS.filters.has(key)) return GLASS.filters.get(key);
+  if (!GLASS.svg) {
+    GLASS.svg = document.createElementNS(SVGNS, "svg");
+    GLASS.svg.setAttribute("aria-hidden", "true");
+    GLASS.svg.setAttribute("style", "position:absolute;width:0;height:0");
+    document.body.append(GLASS.svg);
+  }
+  const id = "fw-glass-" + ++GLASS.n;
+  const mk = (tag, attrs) => {
+    const n = document.createElementNS(SVGNS, tag);
+    for (const [a, v] of Object.entries(attrs)) n.setAttribute(a, v);
+    return n;
+  };
+  const f = mk("filter", {id, x: 0, y: 0, width: w, height: h, filterUnits: "userSpaceOnUse", "color-interpolation-filters": "sRGB"});
+  f.append(
+    mk("feImage", {href: glassMap(w, h, r, band), x: 0, y: 0, width: w, height: h, preserveAspectRatio: "none", result: "map"}),
+    mk("feGaussianBlur", {in: "SourceGraphic", stdDeviation: blur, edgeMode: "duplicate", result: "frost"}),
+    mk("feDisplacementMap", {in: "SourceGraphic", in2: "map", scale: band * 1.6, xChannelSelector: "R", yChannelSelector: "G", result: "bent"}),
+    mk("feGaussianBlur", {in: "bent", stdDeviation: 0.6, result: "bentSoft"}),
+    mk("feColorMatrix", {in: "map", type: "matrix", values: "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0", result: "rim"}),
+    mk("feComposite", {in: "bentSoft", in2: "rim", operator: "in", result: "clearRim"}),
+    mk("feMerge", {}));
+  f.lastChild.append(mk("feMergeNode", {in: "frost"}), mk("feMergeNode", {in: "clearRim"}));
+  GLASS.svg.append(f);
+  GLASS.filters.set(key, id);
+  if (GLASS.filters.size > 80) {  // forget the oldest sizes nothing uses any more
+    for (const [oldKey, oldId] of GLASS.filters) {
+      if (GLASS.filters.size <= 60) break;
+      if (document.querySelector(`[data-lens="${oldId}"]`)) continue;
+      GLASS.filters.delete(oldKey);
+      document.getElementById(oldId)?.remove();
+    }
+  }
+  return id;
+}
+// Every glass panel gets its lens automatically: whatever matches LENS, as soon as it is in the page and has a
+// size. Corner radius comes from its CSS; --lens (rim width), --frost (blur of the middle) and --sat can tune it.
+const LENS = ".modal-card, .toast";  // real glass only; the rest is painted (see style.css)
+function lensApply(node) {
+  const w = node.offsetWidth, h = node.offsetHeight;
+  if (!w || !h || !node.isConnected) return;
+  const cs = getComputedStyle(node), num = (v, d) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : d);
+  const r = Math.round(Math.min(num(cs.borderTopLeftRadius, 0), w / 2, h / 2));
+  const band = Math.round(Math.min(num(cs.getPropertyValue("--lens"), 18), w / 4, h / 4));
+  const id = glassFilter(w, h, r, band, num(cs.getPropertyValue("--frost"), 10));
+  node.dataset.lens = id;
+  node.style.backdropFilter = `url(#${id}) saturate(${num(cs.getPropertyValue("--sat"), 180)}%)`;
+}
+const lensNodes = (root) => (root.nodeType !== 1 ? [] : [...(root.matches(LENS) ? [root] : []), ...root.querySelectorAll(LENS)]);
+function lensStart() {
+  if (!GLASS.on) return;
+  GLASS.ro = new ResizeObserver((entries) => { for (const e of entries) lensApply(e.target); });
+  new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.removedNodes) for (const g of lensNodes(n)) GLASS.ro.unobserve(g);
+      for (const n of m.addedNodes) for (const g of lensNodes(n)) GLASS.ro.observe(g);
+    }
+  }).observe(document.body, {childList: true, subtree: true});
+  for (const g of lensNodes(document.body)) GLASS.ro.observe(g);
+}
+
+// The backdrop, painted once (again after a resize): sharp into a canvas behind the page, and blurred into a small
+// image that the scrolling panels show as their glass (--frosted in style.css). Layers from bottom to top.
+// Clouds: [x, y, radius x, radius y] as parts of the window, color, opacity, where they have faded out.
+const BACKDROP = {
+  clouds: [
+    [.48, .54, .28, .32, "255,216,150", .55, .70], [.80, .88, .40, .46, "255,120,158", .60, .72],
+    [.86, .12, .30, .36, "255,188,100", .86, .70], [.14, .18, .34, .40, "255,108,78", .80, .70],
+    [.60, .10, .16, .20, "190,150,255", .40, .70], [.92, .56, .20, .24, "255,146,86", .55, .70],
+    [.24, .84, .26, .30, "128,168,255", .50, .70],
+  ],
+  // [x, y, radius in px, line width (0 = filled disc), color, opacity]: crisp edges for the real glass to bend
+  shapes: [[.38, .20, 66.5, 3, "255,255,255", .5], [.70, .76, 76.5, 0, "255,236,220", .40],
+    [.80, .34, 163, 4, "255,255,255", .55], [.30, .66, 120.5, 0, "255,255,255", .30]],
+};
+function drawBackdrop(ctx, w, h) {
+  ctx.fillStyle = "#fcefe6";
+  ctx.fillRect(0, 0, w, h);
+  for (const [x, y, rx, ry, rgb, a, end] of BACKDROP.clouds) {
+    ctx.save();
+    ctx.translate(x * w, y * h);
+    ctx.scale(rx * w, ry * h);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    g.addColorStop(0, `rgba(${rgb},${a})`);
+    g.addColorStop(end, `rgba(${rgb},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+  }
+  for (const [x, y, r, line, rgb, a] of BACKDROP.shapes) {
+    ctx.beginPath();
+    ctx.arc(x * w, y * h, r, 0, 2 * Math.PI);
+    if (line) { ctx.lineWidth = line; ctx.strokeStyle = `rgba(${rgb},${a})`; ctx.stroke(); }
+    else { ctx.fillStyle = `rgba(${rgb},${a})`; ctx.fill(); }
+  }
+}
+function paintBackdrop() {
+  const w = innerWidth, h = innerHeight, dpr = devicePixelRatio || 1;
+  let sharp = $("#backdrop");
+  if (!sharp) {
+    sharp = el("canvas", {id: "backdrop", "aria-hidden": "true"});
+    document.body.prepend(sharp);
+  }
+  sharp.width = Math.round(w * dpr);
+  sharp.height = Math.round(h * dpr);
+  const sc = sharp.getContext("2d");
+  sc.scale(dpr, dpr);
+  drawBackdrop(sc, w, h);
+  // the blurred copy at a quarter of the size (the blur hides it). Painted with a margin, so the blur doesn't pull
+  // in emptiness at the window's edges.
+  const q = 4, m = 40, bw = Math.ceil(w / q), bh = Math.ceil(h / q);
+  const big = el("canvas", {width: bw + 2 * m / q, height: bh + 2 * m / q});
+  const bc = big.getContext("2d");
+  bc.scale(1 / q, 1 / q);
+  bc.translate(m, m);
+  bc.fillStyle = "#fcefe6";
+  bc.fillRect(-m, -m, w + 2 * m, h + 2 * m);
+  drawBackdrop(bc, w, h);
+  const frost = el("canvas", {width: bw, height: bh});
+  const fc = frost.getContext("2d");
+  fc.filter = "blur(5px) saturate(180%)";  // ignored where unsupported: the downscaling alone still softens it
+  fc.drawImage(big, -m / q, -m / q);
+  document.documentElement.style.setProperty("--frosted", `url(${frost.toDataURL("image/jpeg", 0.9)})`);
+}
+let backdropTimer = 0;
+addEventListener("resize", () => { clearTimeout(backdropTimer); backdropTimer = setTimeout(paintBackdrop, 150); });
+
 // ------------------------------------------------------------------ connection
 async function scan() {
   if (S.connecting) return;
   let data;
   try { data = await API.call("GET", "devices"); } catch (e) { return handleError(e); }
   S.devices = data.devices;
+  S.dfu = data.dfu || []; S.dfuUtil = data.dfuUtil; S.ruleDfu = data.ruleDfu;
   if (S.dev) {  // still plugged in?
     if (!S.devices.some((d) => d.path === S.dev.path && d.access)) disconnect();
     return;
   }
   const usable = S.devices.filter((d) => d.access);
   const sel = $("#device-select");
-  if (!S.devices.length) {
+  if (!usable.length && fwActive()) {
+    // the firmware wizard keeps the screen while the keyboard is in update mode or restarting
+  } else if (!usable.length && S.dfu.length) {
+    showStatus("A keyboard is waiting in firmware-update mode", [
+      el("p", {}, "It doesn’t work as a keyboard in this mode. This happens after restarting it into update mode, or when an install was interrupted. Nothing is broken."),
+      el("p", {}, el("button", {class: "primary", onclick: guard(fwStartRescue)}, "Install firmware…")),
+      el("p", {class: "muted"}, "To use it normally instead, unplug it and plug it back in."),
+    ]);
+  } else if (!S.devices.length) {
     showStatus("Looking for your keyboard…", [
       el("p", {}, "Plug in your keyboard. Taster finds it automatically."),
       el("p", {class: "muted"}, "Taster works with keyboards whose firmware supports VIA (for example the Keychron Q and V series)."),
@@ -122,11 +290,16 @@ function disconnect() {
   S.dev = null;
   S.kb = null;
   $("#device-select").hidden = true;
+  if (fwActive()) {
+    $("#device-name").textContent = "";
+    return renderFirmware();
+  }
   showStatus("Looking for your keyboard…", [el("p", {}, "The keyboard was disconnected. Plug it in again.")]);
 }
 
 function showServerGone() {
   stopTester();
+  fwStop();
   S.dev = null;
   clearInterval(scanTimer);
   showStatus("Taster was closed", [el("p", {}, "Start Taster again from your app menu, or run “taster” in a terminal. You can close this window.")]);
@@ -212,6 +385,7 @@ const PAGES = {
   keymap: ["Keymap", "Click a key, then choose what it should do. Each change is stored on the keyboard right away."],
   lighting: ["Lighting", "Pick a preset or fine-tune the effect. You see it live on the keyboard; nothing is kept until you save."],
   macros: ["Macros", "Text and key sequences your keyboard types for you."],
+  firmware: ["Firmware", "Install new firmware on your keyboard, step by step. Taster checks the file first and saves a backup."],
   tester: ["Key tester", "Press every key. Keys light up while pressed and turn green once they worked. This reads the switches directly, so keys that do nothing on the computer show up too."],
   settings: ["Settings", "Backups, keyboard details and resets."],
 };
@@ -227,6 +401,7 @@ function showTab(tab) {
   if (tab === "lighting") guard(renderLighting)();
   if (tab === "macros") guard(renderMacros)();
   if (tab === "tester") renderTester();
+  if (tab === "firmware") guard(renderFirmware)();
   if (tab === "settings") renderSettings();
 }
 $("#tabs").addEventListener("click", guard(async (e) => {
@@ -1056,12 +1231,543 @@ function renderTester() {
 function stopTester() { clearTimeout(testerTimer); testerTimer = null; }
 $("#tester-clear").addEventListener("click", () => { tested.clear(); renderTester(); });
 
+// ------------------------------------------------------------------ firmware tab
+// A guided firmware install for keyboards with an STM32 chip: choose and check a file, save a backup,
+// restart the keyboard into firmware-update mode, install with dfu-util (run by the server), put the
+// settings back. Only Taster's own checks decide whether "Next" is allowed; nothing is flashed without
+// the user pressing the install button.
+const FW = {
+  step: "choose", library: null, target: null, file: null, fileName: "", sure: false,
+  backup: null, backupName: "", backupError: "", committed: false, rescue: false,
+  flash: null, error: "", timer: null, since: 0, doneAt: 0, restored: null, shown: null,
+};
+const FW_ORDER = ["choose", "prepare", "mode", "flash", "done"];
+const fwActive = () => FW.committed || FW.rescue;  // the wizard owns the screen, even without a keyboard
+const usbId = (vid, pid) => `${vid.toString(16).padStart(4, "0")}:${pid.toString(16).padStart(4, "0")}`;
+function fwVersion(bcd) {  // USB bcdDevice as a version: 0x0107 -> "1.7", 0x0110 -> "1.10"
+  if (bcd == null) return "unknown";
+  const minor = (bcd & 0xff).toString(16).padStart(2, "0");
+  return `${(bcd >> 8).toString(16)}.${minor[0] === "0" ? minor[1] : minor}`;
+}
+const versionKey = (v) => String(v).split(".").map((n) => n.padStart(4, "0")).join(".");
+function libraryFor(t) {
+  return t && FW.library ? (FW.library.keyboards || []).find((k) => k.usb === usbId(t.vid, t.pid)) : null;
+}
+function fwStop() { clearTimeout(FW.timer); FW.timer = null; }
+function fwReset() {
+  fwStop();
+  Object.assign(FW, {step: "choose", file: null, fileName: "", sure: false, backup: null, backupName: "",
+    backupError: "", committed: false, rescue: false, flash: null, error: "", restored: null, shown: null});
+}
+function fwGo(step) {
+  fwStop();
+  FW.step = step;
+  FW.error = "";
+  renderFirmware();
+}
+
+// The keyboard is gone but waits in update mode: offered on the start screen
+function fwStartRescue() {
+  fwReset();
+  FW.rescue = true;
+  FW.target = null;
+  showTab("firmware");
+}
+
+// ---- look: a setup assistant in the manner of Apple's.
+// Each step is one glass card (symbol, title, lead, grouped lists) with floating glass buttons below it.
+// When the step changes, the old card slides out to the left and the new one in from the right (reversed for Back).
+const SVGNS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  keyboard: '<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h1M9.5 10h1M13 10h1M16.5 10h1M6 14h1M9 14h6M17 14h1"/>',
+  checklist: '<path d="M10.5 6.5H20M10.5 12H20M10.5 17.5H20"/><path d="M3.8 6.6l1.5 1.5 2.5-2.7M3.8 12.1l1.5 1.5 2.5-2.7M3.8 17.6l1.5 1.5 2.5-2.7"/>',
+  download: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v8.5M8.3 12.6 12 16.3l3.7-3.7"/>',
+  chip: '<rect x="5.5" y="5.5" width="13" height="13" rx="2.5"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/>',
+  seal: '<path d="M12 2.8l2.2 1.6 2.7-.1.9 2.6 2.2 1.6-.8 2.6.8 2.6-2.2 1.6-.9 2.6-2.7-.1L12 21.2l-2.2-1.6-2.7.1-.9-2.6-2.2-1.6.8-2.6-.8-2.6 2.2-1.6.9-2.6 2.7.1z"/><path d="M8.6 12.2l2.3 2.3 4.5-4.6"/>',
+  warning: '<path d="M10.3 4.2 2.6 17.6a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4.2M12 17.2h.01"/>',
+  check: '<path d="M6 12.5l4 4 8-9"/>',
+  alert: '<path d="M12 6.5v7M12 17.3h.01"/>',
+  info: '<path d="M12 11v6M12 7.3h.01"/>',
+  minus: '<path d="M7 12h10"/>',
+  doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  restore: '<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5v4h4"/>',
+  cable: '<path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/>',
+  hand: '<path d="M8 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V10m0-.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7 6 6 0 0 1-5-2.7L3.3 15a1.5 1.5 0 0 1 2.4-1.8L8 15.5"/>',
+  chevron: '<path d="M14.5 5.5 8 12l6.5 6.5"/>',
+  external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
+};
+const fwIcon = (name, cls = "") => el("span", {class: "ic " + cls, html: `<svg viewBox="0 0 24 24">${ICONS[name]}</svg>`});
+function fwActivity(cls = "") {  // Apple-style activity indicator: twelve spokes, turning in steps
+  let lines = "";
+  for (let i = 0; i < 12; i++) {
+    lines += `<line x1="12" y1="2.5" x2="12" y2="7" transform="rotate(${i * 30} 12 12)" opacity="${(0.2 + 0.8 * i / 11).toFixed(2)}"/>`;
+  }
+  return el("span", {class: "activity " + cls, html: `<svg viewBox="0 0 24 24">${lines}</svg>`});
+}
+
+// building blocks
+const fwBtn = (label, onclick, {primary = false, disabled = false} = {}) =>
+  el("button", {class: primary ? "glass glass-btn tint fw-primary" : "glass glass-btn", disabled, onclick}, label);
+const fwPill = (label, onclick) => el("button", {class: "fw-pill", onclick}, label);
+const TONE = {ok: ["check", "green"], bad: ["alert", "red"], warn: ["alert", "amber"], info: ["info", "blue"], skip: ["minus", "gray"]};
+function fwRow({icon, tone = "gray", spin = false, title, detail, extra, right}) {
+  const mark = spin ? el("span", {class: "ic"}, fwActivity("small")) : icon ? fwIcon(icon, tone) : null;
+  return el("div", {class: "fw-row" + (mark ? "" : " plain")}, mark,
+    el("div", {class: "fw-row-text"}, el("div", {class: "t"}, title), detail && el("div", {class: "d"}, detail), extra),
+    right && el("div", {class: "fw-row-right"}, right));
+}
+const fwGroup = (label, ...rows) => el("div", {class: "fw-groupwrap"}, label && el("div", {class: "fw-group-label"}, label),
+  el("div", {class: "fw-group"}, ...rows));
+function fwRing(pct) {
+  const c = 2 * Math.PI * 52;
+  return el("div", {class: "fw-hero ring", html: `<svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="52"/>` +
+    `<circle class="fill" cx="60" cy="60" r="52" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${(c * (1 - pct / 100)).toFixed(1)}" transform="rotate(-90 60 60)"/></svg>` +
+    `<span>${pct}%</span>`});
+}
+
+async function renderFirmware() {
+  if (S.tab !== "firmware") return;
+  if (!FW.library) FW.library = await API.call("GET", "firmware/library").catch(() => ({keyboards: []}));
+  if (S.dev && FW.rescue && !FW.committed) FW.rescue = false;  // the keyboard came back by itself
+  if (S.dev && !FW.committed) {
+    FW.target = {vid: S.dev.vid, pid: S.dev.pid, name: (S.def && S.def.name) || S.dev.name, version: S.dev.version};
+  }
+  $("#tabs").hidden = fwActive() || !S.dev;  // no leaving the wizard half way
+  $("#page-head").hidden = true;  // each step's own heading says what the page is for
+  const steps = FW.rescue && FW.step !== "mode" ? [["choose", "Choose"], ["prepare", "Prepare"], ["flash", "Install"], ["done", "Done"]]
+    : [["choose", "Choose"], ["prepare", "Prepare"], ["mode", "Update mode"], ["flash", "Install"], ["done", "Done"]];
+  const at = steps.findIndex(([id]) => id === FW.step);
+  const v = {choose: fwChoose, prepare: fwPrepare, mode: fwMode, flash: fwFlash, done: fwDone}[FW.step]();
+  const hero = v.ring != null ? fwRing(v.ring) : v.busy ? el("div", {class: "fw-hero busy"}, fwActivity())
+    : el("div", {class: `fw-hero ${v.tone || "coral"}`}, fwIcon(v.icon));
+  const card = el("section", {class: "glass fw-card"}, hero, el("h1", {}, v.title),
+    v.lead && el("p", {class: "fw-lead"}, v.lead), ...(v.body || []),
+    v.footnote && el("p", {class: "fw-footnote"}, v.footnote));
+  const tools = el("div", {class: "fw-toolbar"},
+    v.back ? el("button", {class: "glass glass-btn round", title: "Back", "aria-label": "Back", onclick: v.back}, fwIcon("chevron")) : null,
+    el("div", {class: "spacer"}), ...(v.actions || []).filter(Boolean));
+  const page = el("div", {class: "fw-page"}, card, tools);
+  const root = $("#firmware-body");
+  let stage = $(".fw-stage", root);
+  if (!stage) {
+    stage = el("div", {class: "fw-stage"});
+    root.replaceChildren(fwStepsBar(steps), stage);
+  } else if (root.firstElementChild.querySelectorAll(".dots i").length !== steps.length) {
+    root.firstElementChild.replaceWith(fwStepsBar(steps));
+  }
+  fwStepsShow(root.firstElementChild, at);
+  fwShow(stage, page);
+}
+
+// The step capsule stays in place: its dots stretch, and the step name glides in from the side the card comes
+// from. All names sit stacked in one grid cell, so the capsule is as wide as the longest and never changes size.
+function fwStepsBar(steps) {
+  return el("div", {class: "glass fw-steps"},
+    el("span", {class: "dots"}, steps.map(() => el("i"))),
+    el("span", {class: "labels"}, steps.map(([, name], i) =>
+      el("span", {}, el("span", {class: "muted"}, `Step ${i + 1} of ${steps.length}`), " ", el("b", {}, name)))));
+}
+function fwStepsShow(bar, at) {
+  bar.querySelectorAll(".dots i").forEach((d, i) => { d.className = i < at ? "past" : i === at ? "now" : ""; });
+  const labels = [...bar.querySelectorAll(".labels > span")];
+  const was = labels.findIndex((l) => l.classList.contains("on"));
+  if (was === at) return;
+  labels.forEach((l, i) => l.classList.toggle("on", i === at));
+  if (was < 0 || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // the old name is gone before the new one shows, so they never overlap
+  const dir = at > was ? 1 : -1, opts = {duration: 520, easing: "ease-out"};
+  const out = `translateX(${-dir * 16}px)`, inn = `translateX(${dir * 16}px)`;
+  labels[was].classList.add("off");
+  labels[was].animate([{transform: "none", opacity: 1}, {transform: out, opacity: 0, offset: 0.4}, {transform: out, opacity: 0}], opts)
+    .finished.then(() => labels[was].classList.remove("off"), () => {});
+  labels[at].animate([{transform: inn, opacity: 0}, {transform: inn, opacity: 0, offset: 0.4}, {transform: "none", opacity: 1}], opts);
+}
+function fwShow(stage, page) {
+  const prev = FW.shown;
+  FW.shown = FW.step;
+  for (const old of stage.querySelectorAll(".fw-leaving")) old.remove();
+  const cur = stage.firstElementChild;
+  if (!cur || !prev || prev === FW.step || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    stage.replaceChildren(page);
+    return;
+  }
+  const dir = FW_ORDER.indexOf(FW.step) >= FW_ORDER.indexOf(prev) ? 1 : -1;
+  cur.classList.add("fw-leaving");
+  cur.inert = true;  // its buttons must not react while it slides out
+  stage.append(page);
+  // transform only: fading would make the cards' ancestors translucent, and glass can't see through those
+  const opts = {duration: 520, easing: "cubic-bezier(.32,.72,0,1)"};
+  cur.animate([{transform: "none"}, {transform: `translateX(${-dir * 85}vw) scale(.94)`}], opts)
+    .finished.then(() => cur.remove(), () => {});
+  page.animate([{transform: `translateX(${dir * 85}vw) scale(.94)`}, {transform: "none"}], opts);
+}
+
+const fwCmd = (text) => el("pre", {class: "fw-cmd"}, text);
+const RULE_CMD = "sudo sh -c 'install -m 644 70-taster.rules /etc/udev/rules.d/ && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --action=change'";
+
+// ---- step 1: which firmware
+function fwVerdict() {
+  const f = FW.file, t = FW.target;
+  if (!f) return null;
+  const id = f.usb ? usbId(f.usb.vid, f.usb.pid) : "";
+  const named = f.names.length ? ` (“${f.names[0]}”)` : "";
+  const fileVer = f.known ? f.known.firmware.version : f.usb ? fwVersion(f.usb.version) : null;
+  const extra = [];
+  if (t && t.version != null && fileVer) {
+    const have = fwVersion(t.version);
+    if (versionKey(fileVer) === versionKey(have)) extra.push(" You already have this version. Installing it again is fine; it can repair a broken install.");
+    else if (versionKey(fileVer) < versionKey(have)) extra.push(` This is older than the firmware on your keyboard (v${have}).`);
+  }
+  if (!f.stm32) {
+    return {level: "bad", title: "Taster can’t install this file",
+      text: "It isn’t firmware for an STM32 chip, and those are the only keyboards Taster can install firmware on (for example the Keychron Q series). Check that you downloaded the .bin file for your exact keyboard."};
+  }
+  if (f.known) {
+    const kb = f.known.keyboard, fw = f.known.firmware;
+    if (t && kb.usb !== usbId(t.vid, t.pid)) {
+      return {level: "bad", title: "This firmware is for a different keyboard",
+        text: `It is the official firmware for the ${kb.name}, but your keyboard is a ${t.name} (USB ID ${usbId(t.vid, t.pid)}). Installing it would stop your keyboard from working until you install the right file.`};
+    }
+    return {level: "good", title: "Official firmware, verified", sure: !t,
+      text: `${kb.name}, version ${fw.version}. The file is exactly the official one (its checksum matches Taster’s library).` +
+        (t ? "" : " Taster can’t see which keyboard is waiting in update mode: make sure it is this one.") + extra.join("")};
+  }
+  if (f.usb && t && (f.usb.vid !== t.vid || f.usb.pid !== t.pid)) {
+    return {level: "bad", title: "This firmware is for a different keyboard",
+      text: `The file is made for USB ID ${id}${named}, but your keyboard has ${usbId(t.vid, t.pid)}. Installing it would stop your keyboard from working until you install the right file.`};
+  }
+  if (f.usb && t) {
+    return {level: "good", title: "Made for your keyboard",
+      text: `The file is made for your keyboard’s USB ID (${id}${named}), version ${fwVersion(f.usb.version)}. It isn’t in Taster’s library, so Taster can’t tell whether it is an official release; only use files from a source you trust.` + extra.join("")};
+  }
+  if (f.usb) {
+    return {level: "warn", title: "Check that this is your keyboard", sure: true,
+      text: `The file is made for USB ID ${id}${named}, version ${fwVersion(f.usb.version)}. Taster can’t see which keyboard is waiting in update mode, so it can’t compare.`};
+  }
+  return {level: "warn", title: "Taster can’t tell which keyboard this file is for", sure: true,
+    text: "The file doesn’t say which keyboard it was made for. Only continue if you are sure it is the right firmware: the wrong one stops the keyboard from working until you install the right file."};
+}
+
+async function fwChooseFile() {
+  const f = await pickFile(".bin,.zip,application/octet-stream,application/zip");
+  if (f) await fwUseFile(f);
+}
+async function fwUseFile(f) {
+  FW.file = null; FW.sure = false; FW.fileName = f.name;
+  try {
+    FW.file = await API.call("POST", "firmware", await f.arrayBuffer(), true);
+  } catch (e) {
+    FW.fileName = "";
+    renderFirmware();
+    throw e;
+  }
+  renderFirmware();
+}
+
+function fwChoose() {
+  const t = FW.target, kb = libraryFor(t), v = fwVerdict();
+  const ok = v && v.level !== "bad" && (!v.sure || FW.sure);
+  const body = [];
+  if (t) {
+    body.push(fwGroup("", fwRow({icon: "keyboard", tone: "gray", title: t.name,
+      detail: `Firmware ${t.version == null ? "version unknown" : "v" + fwVersion(t.version)} · USB ${usbId(t.vid, t.pid)}`})));
+  }
+  const rows = [kb
+    ? fwRow({icon: "download", tone: "blue", title: "Download the firmware", detail: kb.downloadHint,
+        right: el("a", {class: "fw-pill", href: kb.download, target: "_blank", rel: "noopener noreferrer"}, "Open", fwIcon("external"))})
+    : fwRow({icon: "download", tone: "blue", title: "Get the firmware",
+        detail: "Download the .bin file for your exact keyboard from the maker’s website, or build it with QMK."})];
+  rows.push(fwRow({icon: "doc", tone: "gray", title: FW.file ? FW.fileName : "Choose the downloaded file",
+    detail: FW.file ? `${FW.file.size.toLocaleString("en")} bytes` : kb ? "Taster checks that it is exactly the official file." : "A .bin file, or a .zip with one .bin inside.",
+    right: fwPill(FW.file ? "Change…" : "Choose…", guard(fwChooseFile))}));
+  if (v) rows.push(fwRow({icon: v.level === "good" ? "seal" : v.level === "bad" ? "alert" : "warning",
+    tone: {good: "green", warn: "amber", bad: "red"}[v.level], title: v.title, detail: v.text}));
+  if (v && v.sure) {
+    rows.push(fwRow({title: "I’m sure this is the right firmware for my keyboard",
+      right: el("label", {class: "fw-switch fw-sure"}, el("input", {type: "checkbox", checked: FW.sure,
+        onchange: (e) => { FW.sure = e.target.checked; renderFirmware(); }}), el("span"))}));
+  }
+  body.push(fwGroup("Firmware file", ...rows));
+  return {
+    icon: "keyboard", tone: "coral",
+    title: t ? "Update your keyboard’s firmware" : "Your keyboard is waiting for new firmware",
+    lead: t ? "Taster guides you through it and checks the file before anything happens."
+      : "It is in firmware-update mode, so it doesn’t type right now. Choose the firmware to install, or unplug the keyboard and plug it back in to use it normally.",
+    body,
+    footnote: "Nothing changes on your keyboard until you start the install.",
+    actions: [fwBtn("Continue", guard(fwToPrepare), {primary: true, disabled: !ok})],
+  };
+}
+
+// ---- step 2: backup and checks
+async function fwToPrepare() {
+  fwGo("prepare");
+  if (S.dev && !FW.backup) await fwBackup();
+}
+async function fwBackup() {
+  FW.backupError = "";
+  try {
+    const b = await collectBackup();
+    const name = (S.def.name || "keyboard").replace(/[^\w-]+/g, "-").toLowerCase();
+    FW.backupName = `${name}-before-firmware-${new Date().toISOString().slice(0, 10)}.json`;
+    download(FW.backupName, JSON.stringify(b, null, 1));
+    FW.backup = b;
+  } catch (e) {
+    FW.backupError = e.message || String(e);
+  }
+  renderFirmware();
+}
+async function fwRecheck() {
+  await scan();
+  renderFirmware();
+}
+function fwPrepare() {
+  const check = (state, title, detail, extra) => fwRow({icon: (TONE[state] || [])[0], tone: (TONE[state] || [])[1], spin: state === "wait", title, detail, extra});
+  const rows = [];
+  if (FW.backup) rows.push(check("ok", "Backup saved", `“${FW.backupName}” is in your Downloads folder. Installing firmware usually resets the keymap, knob, macros and lighting; Taster offers to put them back afterwards.`));
+  else if (FW.backupError) rows.push(check("bad", "The backup failed", FW.backupError, fwPill("Try again", guard(fwBackup))));
+  else if (S.dev) rows.push(check("wait", "Saving a backup…"));
+  else rows.push(check("skip", "No backup", "Not possible while the keyboard is in update mode. Your settings will most likely be reset to the factory defaults."));
+  rows.push(S.dfuUtil ? check("ok", "dfu-util is installed", "The standard tool that writes firmware to STM32 chips. Taster runs it for you.")
+    : check("bad", "dfu-util is missing", "Taster uses this standard tool to write the firmware. Install it with:", fwCmd("sudo apt install dfu-util")));
+  rows.push(S.ruleDfu ? check("ok", "Permission rule is up to date", "Taster may talk to the keyboard in update mode, so no password is needed while installing.")
+    : check("bad", "The permission rule needs an update", "It now also covers firmware-update mode. Run this once in Taster’s folder (see README.md), even if you installed the rule before:", fwCmd(RULE_CMD)));
+  const cable = fwRow({icon: "cable", tone: "blue", title: "Use a reliable cable and USB port",
+    detail: "Don’t unplug the keyboard while the firmware installs. If it does get interrupted, nothing is lost: the update mode is built into the chip, so you can always try again."});
+  const ready = S.dfuUtil && S.ruleDfu && (FW.backup || !S.dev);
+  return {
+    icon: "checklist", tone: "amber",
+    title: "Get ready",
+    lead: "Taster saves a backup of your settings and checks that everything the install needs is in place.",
+    body: [fwGroup("", ...rows), fwGroup("", cable)],
+    back: () => fwGo("choose"),
+    actions: [!(S.dfuUtil && S.ruleDfu) && fwBtn("Check Again", guard(fwRecheck)),
+      fwBtn("Continue", () => fwGo(FW.rescue ? "flash" : "mode"), {primary: true, disabled: !ready})],
+  };
+}
+
+// ---- step 3: firmware-update mode
+const RESET_FIGURE = `<svg viewBox="0 0 540 120" aria-hidden="true">
+  <g transform="translate(10 10)">
+    <rect class="f-kb" x="0" y="25" width="120" height="62" rx="9"/>
+    <path class="f-keys" d="M12 40h12M30 40h12M48 40h12M66 40h12M84 40h12M102 40h6M12 55h18M36 55h12M54 55h12M72 55h12M90 55h18M12 70h12M30 70h48M84 70h12M102 70h6"/>
+    <rect class="f-port" x="119" y="36" width="6" height="12" rx="1.5"/>
+    <rect class="f-plug" x="146" y="34" width="14" height="16" rx="3"/><path class="f-cable" d="M160 42c10 0 8 40 18 40"/>
+    <path class="f-arrow" d="M132 22h22M148 16l6 6-6 6"/>
+  </g>
+  <g transform="translate(200 10)">
+    <rect class="f-pcb" x="0" y="8" width="140" height="92" rx="8"/>
+    <rect class="f-cap" x="10" y="16" width="26" height="22" rx="4"/><rect class="f-cap" x="104" y="16" width="26" height="22" rx="4"/>
+    <rect class="f-gap" x="10" y="50" width="120" height="38" rx="5"/>
+    <rect class="f-switch" x="78" y="57" width="24" height="24" rx="3"/><path class="f-keys" d="M90 63v12M84 69h12"/>
+    <circle class="f-ring" cx="58" cy="69" r="10"/><circle class="f-btn" cx="58" cy="69" r="4.5"/>
+    <path class="f-pick" d="M20 -2 56 64"/>
+  </g>
+  <g transform="translate(380 10)">
+    <rect class="f-kb" x="0" y="25" width="120" height="62" rx="9"/>
+    <path class="f-keys" d="M12 40h12M30 40h12M48 40h12M66 40h12M84 40h12M102 40h6M12 55h18M36 55h12M54 55h12M72 55h12M90 55h18M12 70h12M30 70h48M84 70h12M102 70h6"/>
+    <rect class="f-plug" x="122" y="34" width="14" height="16" rx="3"/><path class="f-cable" d="M136 42c10 0 4 40 14 40"/>
+    <path class="f-arrow" d="M152 22h-14M144 16l-6 6 6 6"/>
+    <circle class="f-clock" cx="60" cy="8" r="13"/><path class="f-keys" d="M60 1v7l5 3"/>
+  </g>
+</svg>`;
+
+async function fwEnterMode() {
+  FW.committed = true;
+  FW.waitShown = "";
+  FW.since = Date.now();
+  FW.error = "";
+  if (S.kb) await S.kb.bootloader();
+  fwWaitForMode();
+}
+async function fwWaitForMode() {
+  fwStop();
+  try {
+    const data = await API.call("GET", "devices");
+    S.dfu = data.dfu || [];
+    if (S.dfu.length > 1) FW.error = "More than one device is in firmware-update mode. Unplug the others.";
+    else if (S.dfu.length === 1 && !S.dfu[0].access) FW.error = "The keyboard is in update mode, but Taster may not talk to it. Install the current permission rule (see the Prepare step), then unplug the keyboard and start again.";
+    else if (S.dfu.length === 1) return fwStartFlash();
+    else FW.error = "";
+  } catch (e) {
+    if (e.kind === "server") return showServerGone();
+  }
+  // redraw only when something changed: anything redrawn inside glass makes the browser recompute the glass
+  const shown = `${FW.error}|${Date.now() - FW.since > 6000}`;
+  if (shown !== FW.waitShown) {
+    FW.waitShown = shown;
+    renderFirmware();
+  }
+  FW.timer = setTimeout(fwWaitForMode, 700);
+}
+function fwCancelMode() {
+  fwStop();
+  FW.committed = false;
+  fwGo("prepare");
+  if (!S.dev) scan();
+}
+function fwMode() {
+  const kb = libraryFor(FW.target);
+  if (!FW.committed) {
+    return {
+      icon: "download", tone: "rose",
+      title: "Ready to install",
+      lead: "Taster restarts your keyboard into firmware-update mode and then installs the firmware by itself. It takes less than a minute.",
+      body: [fwGroup("", fwRow({icon: "hand", tone: "gray", title: "Use your mouse",
+        detail: "While the install runs, the keyboard doesn’t type and its lights are off."}))],
+      back: () => fwGo("prepare"),
+      actions: [fwBtn("Restart and Install", guard(fwEnterMode), {primary: true})],
+    };
+  }
+  const slow = Date.now() - FW.since > 6000;
+  const body = [];
+  if (FW.error) body.push(fwGroup("", fwRow({icon: "alert", tone: "red", title: "Something is in the way", detail: FW.error})));
+  if (slow) {
+    body.push(fwGroup("How", el("div", {class: "fw-figure-box"},
+      el("div", {class: "fw-figure", html: RESET_FIGURE}),
+      el("ol", {class: "fw-figure-steps"},
+        el("li", {}, el("b", {}, "Unplug"), " the keyboard’s cable."),
+        el("li", {}, el("b", {}, "Hold the reset button. "), kb ? kb.resetButton : "Where it is differs between keyboards; on many it is on the circuit board under the space bar. The keyboard’s manual tells you. A toothpick works well."),
+        el("li", {}, el("b", {}, "Plug the cable back in"), " while you hold the button, then let go after about 2 seconds.")))));
+  }
+  return {  // no spinner once the guide shows: people read it for a while, and a turning spinner costs power
+    busy: !slow, icon: "hand", tone: "amber",
+    title: slow ? "Press the reset button" : "Switching to update mode…",
+    lead: slow ? "The keyboard didn’t switch by itself. Use its reset button as shown below; Taster continues as soon as it sees the keyboard in update mode."
+      : "This usually takes a second.",
+    body,
+    footnote: "Changed your mind? Cancel, then unplug the keyboard and plug it back in if it stays dark.",
+    actions: [fwBtn("Cancel", fwCancelMode)],
+  };
+}
+
+// ---- step 4: install
+async function fwStartFlash() {
+  fwStop();
+  FW.committed = true;
+  FW.step = "flash";
+  FW.error = "";
+  try {
+    FW.flash = await API.call("POST", "firmware/flash", {sha256: FW.file.sha256});
+  } catch (e) {
+    if (e.kind === "server") return showServerGone();
+    FW.flash = {state: "failed", message: e.message, log: ""};
+  }
+  fwPollFlash();
+}
+async function fwPollFlash() {
+  fwStop();
+  if (FW.flash && FW.flash.state === "running") {
+    try { FW.flash = await API.call("GET", "firmware/flash"); } catch (e) { if (e.kind === "server") return showServerGone(); }
+  }
+  if (FW.flash && FW.flash.state === "done") {
+    FW.step = "done";
+    FW.doneAt = Date.now();
+    FW.restored = null;
+    renderFirmware();
+    return;
+  }
+  renderFirmware();
+  if (FW.flash && FW.flash.state === "running") FW.timer = setTimeout(fwPollFlash, 300);
+}
+function fwFlash() {
+  const f = FW.flash;
+  if (!f) {  // rescue: the keyboard is already in update mode; installing starts on this click
+    return {
+      icon: "chip", tone: "rose",
+      title: "Ready to install",
+      lead: `Taster installs “${FW.fileName}” on the keyboard that is waiting in update mode. It takes a few seconds.`,
+      back: () => fwGo("prepare"),
+      actions: [fwBtn("Install Now", guard(fwStartFlash), {primary: true})],
+    };
+  }
+  const details = f.log ? el("details", {class: "help fw-details"}, el("summary", {}, "Details"), el("pre", {class: "fw-log"}, f.log)) : null;
+  if (f.state === "failed") {
+    return {
+      icon: "warning", tone: "red",
+      title: "The install didn’t finish",
+      lead: "Your keyboard is fine: the update mode is built into its chip, so you can simply try again.",
+      body: [fwGroup("", fwRow({icon: "alert", tone: "red", title: "What happened", detail: f.message || "dfu-util reported an error.", extra: details}))],
+      footnote: "If the keyboard has left update mode (for example after unplugging it), Taster restarts it into update mode first, or shows you how.",
+      actions: [fwBtn("Try Again", guard(fwRetry), {primary: true})],
+    };
+  }
+  const phase = {erase: "Erasing the old firmware…", download: "Writing the new firmware…"}[f.phase] || "Starting…";
+  return {
+    ring: f.percent || 0,
+    title: "Installing the firmware",
+    lead: `${phase} Don’t unplug the keyboard.`,
+    body: details ? [details] : [],
+  };
+}
+
+async function fwRetry() {
+  FW.flash = null;
+  FW.step = "mode";
+  await fwEnterMode();  // a keyboard that is still (or again) in update mode is found right away
+}
+
+// ---- step 5: done, settings back
+async function fwRestore() {
+  const lost = await applyBackup(FW.backup);
+  FW.restored = {lost};
+  renderFirmware();
+}
+function fwFinish() {
+  fwReset();
+  $("#tabs").hidden = !S.dev;
+  if (S.dev) showTab("keymap");
+  else scan();
+}
+function fwDone() {
+  const t = FW.target, kb = libraryFor(t || S.dev) || (FW.file && FW.file.known && FW.file.known.keyboard);
+  const expected = FW.file && FW.file.usb ? FW.file.usb.version : null;
+  const back = S.dev && (!t || (S.dev.vid === t.vid && S.dev.pid === t.pid));
+  if (!back) {
+    if (!FW.timer && Date.now() - FW.doneAt < 20000) {
+      FW.timer = setTimeout(() => { FW.timer = null; if (FW.step === "done") renderFirmware(); }, 4000);
+    }
+    return {
+      busy: true,
+      title: "Restarting your keyboard…",
+      lead: Date.now() - FW.doneAt > 15000 ? "The firmware is installed. If the keyboard stays dark, unplug it and plug it back in."
+        : "The firmware is installed. The keyboard restarts by itself; this takes a few seconds.",
+    };
+  }
+  const now = S.dev.version, name = (S.def && S.def.name) || S.dev.name;
+  const versions = t && t.version != null && now != null ? `v${fwVersion(t.version)} → v${fwVersion(now)}` : now != null ? `v${fwVersion(now)}` : "";
+  const failed = expected != null && now != null && now !== expected;
+  const body = [];
+  if (FW.backup) {
+    const changed = FW.backup.protocol !== S.protocol;
+    const lost = FW.restored && FW.restored.lost;
+    body.push(fwGroup("Your settings", FW.restored
+      ? fwRow({icon: "check", tone: "green", title: "Settings restored",
+          detail: "Keymap, knob, macros and lighting are back." + (lost ? ` ${lost} key${lost === 1 ? " has" : "s have"} no match in the new firmware and ${lost === 1 ? "is" : "are"} now empty; check the Keymap tab.` : "")})
+      : fwRow({icon: "restore", tone: "blue", title: "Put your settings back",
+          detail: "The new firmware most likely started with factory settings. Taster restores the keymap, knob actions, macros and lighting it saved before the install." +
+            (changed ? ` The new firmware uses VIA protocol ${S.protocol} (before: ${FW.backup.protocol}); Taster converts the keys.` : ""),
+          right: fwPill("Restore", guard(fwRestore))})));
+  }
+  body.push(fwGroup("If something acts strangely", fwRow({icon: "info", tone: "gray", title: "Reset to factory settings",
+    detail: kb && kb.factoryReset ? kb.factoryReset : "The keyboard’s manual tells you how; with VIA firmware it is usually a key combination."})));
+  return {
+    icon: failed ? "warning" : "seal", tone: failed ? "amber" : "green",
+    title: failed ? "The update didn’t take effect" : "Your firmware is updated",
+    lead: failed ? `${name} should now have v${fwVersion(expected)} but still reports v${fwVersion(now)}. Try the install again.`
+      : `${name}${versions ? ` · ${versions}` : ""}`,
+    body,
+    actions: [fwBtn("Done", fwFinish, {primary: !FW.backup || !!FW.restored})],
+  };
+}
+
 // ------------------------------------------------------------------ settings tab
 function renderSettings() {
   const d = S.dev, def = S.def, hx = S.kc.hex;
   const fw = S.firmware;
   const info = [
-    ["Keyboard", def.name || d.name], ["USB ID", `${hx(d.vid)}:${hx(d.pid)}`], ["VIA protocol", String(S.protocol)],
+    ["Keyboard", def.name || d.name], ["USB ID", `${hx(d.vid)}:${hx(d.pid)}`],
+    ["Firmware version", d.version == null ? "unknown" : "v" + fwVersion(d.version)], ["VIA protocol", String(S.protocol)],
     ["Firmware value", fw == null ? "not reported" : `0x${fw.toString(16).padStart(8, "0")}`],
     ["Layers", String(S.layers)], ["Macros", `${S.macroInfo.count} (${S.macroInfo.size} bytes)`],
     ["Layout file", S.defSource === "bundled" ? "built into Taster" : "loaded by you"],
@@ -1123,16 +1829,37 @@ async function loadBackup() {
   if (b.keyboard.vid !== S.dev.vid || b.keyboard.pid !== S.dev.pid) {
     if (!await confirmBox("Different keyboard", `This backup is from “${b.keyboard.name}”. Load it anyway? Keys may end up in the wrong places.`, "Load anyway", "danger")) return;
   }
-  if (b.protocol !== S.protocol && (b.protocol >= 11) !== (S.protocol >= 11)) {
-    throw new Error("This backup was made with much older/newer firmware. Its key numbers do not match this firmware.");
-  }
   if (!await confirmBox("Load backup?", "This replaces the keymap, knob actions, macros and lighting on the keyboard with the backup.", "Load backup")) return;
+  const lost = await applyBackup(b);
+  toast(lost ? `Backup loaded. ${lost} key${lost === 1 ? " has" : "s have"} no match in this firmware and ${lost === 1 ? "is" : "are"} now empty.` : "Backup loaded onto the keyboard.");
+}
+// Key codes from a backup, in this firmware's numbering. VIA protocol 10, 11 and 12 number some keys
+// differently (layer keys, macros, lighting, ...), so each code goes old table -> name -> this table.
+function convertBackupCodes(b) {
+  const from = KEYCODES.forKeyboard({protocol: b.protocol, layers: b.layers, macros: S.macroInfo.count,
+                                     customKeycodes: S.def.customKeycodes || []});
+  if (from.version === S.kc.version) return {keymap: b.keymap, encoders: b.encoders, lost: 0};
+  let lost = 0;
+  const conv = (code) => {
+    if (code == null) return code;
+    const name = from.describe(code).name;
+    if (/^0x/i.test(name)) { lost++; return 0; }  // a code the old table doesn't know: its meaning can't be carried over
+    try { return S.kc.parse(name); } catch { lost++; return 0; }
+  };
+  const keymap = b.keymap.map((layer) => layer.map((row) => row.map(conv)));
+  const encoders = b.encoders && b.encoders.map((layer) => layer && Object.fromEntries(
+    Object.entries(layer).map(([id, pair]) => [id, pair && pair.map(conv)])));
+  return {keymap, encoders, lost};
+}
+// Writes a backup onto the keyboard; returns how many keys could not be converted.
+async function applyBackup(b) {
+  const {keymap, encoders, lost} = convertBackupCodes(b);
   const map = Array.from({length: S.layers}, (_, l) => Array.from({length: S.rows}, (_, r) =>
-    Array.from({length: S.cols}, (_, c) => b.keymap[l]?.[r]?.[c] ?? (l === 0 ? 0 : 1))));
+    Array.from({length: S.cols}, (_, c) => keymap[l]?.[r]?.[c] ?? (l === 0 ? 0 : 1))));
   await S.kb.writeKeymap(map);
-  if (b.encoders && S.encoders) {
+  if (encoders && S.encoders) {
     for (let l = 0; l < S.layers; l++) for (const id of S.encoderIds) {
-      const e = b.encoders[l]?.[id];
+      const e = encoders[l]?.[id];
       if (e) { await S.kb.setEncoder(l, +id, false, e[0]); await S.kb.setEncoder(l, +id, true, e[1]); }
     }
   }
@@ -1145,8 +1872,8 @@ async function loadBackup() {
   }
   for (const ch of channels) await S.kb.saveCustom(ch);
   if (b.layoutOptions != null && S.optionLabels.length) await S.kb.setLayoutOptions(b.layoutOptions);
-  toast("Backup loaded onto the keyboard.");
   await loadKeyboard({definition: S.def, source: S.defSource});
+  return lost;
 }
 async function removeDefinition() {
   await API.call("DELETE", `definition?vid=${S.dev.vid}&pid=${S.dev.pid}`);
@@ -1183,5 +1910,7 @@ function start() {
   ev.addEventListener("quit", () => { ev.close(); showServerGone(); });
   scan();
   scanTimer = setInterval(scan, 2000);
+  paintBackdrop();
+  lensStart();
 }
 start();

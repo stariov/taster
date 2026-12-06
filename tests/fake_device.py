@@ -2,6 +2,9 @@
 Used when TASTER_FAKE points to this file. Not installed."""
 import os
 import random
+import struct
+import sys
+import threading
 import time
 
 PATH = "/fake/q3"
@@ -12,6 +15,13 @@ PROTOCOL = int(os.environ.get("TASTER_FAKE_PROTOCOL", "12"))
 CHANNELS = os.environ.get("TASTER_FAKE_LIGHTING", "channels" if PROTOCOL >= 11 else "legacy") == "channels"
 LEGACY = {0x80: 1, 0x81: 2, 0x82: 3, 0x83: 4}
 EFFECT_MAX = int(os.environ.get("TASTER_FAKE_EFFECT_MAX", "22"))  # last effect the firmware has
+VERSION = int(os.environ.get("TASTER_FAKE_VERSION", "0x0107"), 16)  # USB bcdDevice = firmware version
+# Firmware-update mode: the VIA command "bootloader" switches to "dfu" (the keyboard disappears and a
+# simulated STM32 bootloader appears); a successful simulated flash restarts it with the file's version.
+MODE = os.environ.get("TASTER_FAKE_MODE", "normal")  # "dfu": start in update mode (rescue path)
+FLASHES = 0
+FLASH_SIZE = 256 * 1024
+FAKE_DFU_UTIL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_dfu_util.py")
 
 
 def _store(vid, data):
@@ -106,8 +116,46 @@ S = State()
 
 
 def info():
+    if MODE != "normal":
+        return None
     return {"path": PATH, "vid": VID, "pid": PID, "name": "Keychron Q3 (simulated)",
-            "exists": True, "access": True}
+            "exists": True, "access": True, "version": VERSION}
+
+
+def dfu_info():
+    if MODE != "dfu":
+        return None
+    return {"id": "fake-dfu", "name": "STM32  BOOTLOADER (simulated)", "access": True, "flash": FLASH_SIZE}
+
+
+def _set_mode(mode, delay):
+    def go():
+        global MODE
+        MODE = mode
+    threading.Timer(delay, go).start()
+
+
+def dfu_util_cmd(path):
+    """Command that prints what dfu-util prints. TASTER_FAKE_FLASH_FAIL=1: every install breaks off half
+    way; =once: only the first one."""
+    global FLASHES
+    FLASHES += 1
+    fail = os.environ.get("TASTER_FAKE_FLASH_FAIL", "")
+    return [sys.executable, FAKE_DFU_UTIL, path] + (["fail"] if fail == "1" or (fail == "once" and FLASHES == 1) else [])
+
+
+def flashed(data):
+    """After a simulated flash: restart with the file's version and the newer firmware's protocol."""
+    global VERSION, PROTOCOL, CHANNELS, EFFECT_MAX, MODE
+    i = data.find(struct.pack("<HH", VID, PID))
+    if i >= 8:
+        VERSION = struct.unpack_from("<H", data, i + 4)[0]
+    PROTOCOL = int(os.environ.get("TASTER_FAKE_PROTOCOL_AFTER", "11"))
+    CHANNELS = PROTOCOL >= 11
+    EFFECT_MAX = 22
+    S.__init__()  # new firmware: factory settings
+    MODE = "restarting"
+    _set_mode("normal", 1.5)
 
 
 def transact(p):
@@ -124,9 +172,10 @@ def transact(p):
             r[2:6] = S.layout_options.to_bytes(4, "big")
         elif vid == 0x03:
             # simulate a pressed key now and then so the key tester has something to show
+            # (TASTER_FAKE_KEYS=0: no presses, like a real keyboard nobody types on)
             for row in range(ROWS):
                 val = 0
-                if random.random() < 0.15:
+                if os.environ.get("TASTER_FAKE_KEYS") != "0" and random.random() < 0.15:
                     val = 1 << random.randrange(COLS)
                 r[2 + row * 2:4 + row * 2] = val.to_bytes(2, "big")
         elif vid == 0x04:
@@ -165,8 +214,12 @@ def transact(p):
         pass
     elif cmd == 0x0A:
         S.__init__()
+    elif cmd == 0x0B and os.environ.get("TASTER_FAKE_NO_BOOTLOADER_JUMP"):
+        # like firmware without the VIA bootloader command: the simulated user uses the reset button
+        # TASTER_FAKE_NO_BOOTLOADER_JUMP seconds later
+        _set_mode("dfu", float(os.environ["TASTER_FAKE_NO_BOOTLOADER_JUMP"]))
     elif cmd == 0x0B:
-        pass
+        _set_mode("dfu", 0.3)
     elif cmd == 0x0C:
         r[1] = MACRO_COUNT
     elif cmd == 0x0D:

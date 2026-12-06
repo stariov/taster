@@ -4,15 +4,19 @@
 Runs a small web server on 127.0.0.1 and opens the editor in your browser.
 The server talks to the keyboard through Linux hidraw. Python standard library only.
 """
+import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import select
 import shutil
 import signal
 import subprocess
+import struct
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -20,10 +24,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
 BUNDLED_DEFS = os.path.join(APP_DIR, "definitions")
+LIBRARY = os.path.join(APP_DIR, "firmware.json")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "taster")
 USER_DEFS = os.path.join(CONFIG_DIR, "definitions")
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR")
@@ -32,6 +37,10 @@ RUNTIME_FILE = os.path.join(RUNTIME_DIR, "taster.json") if RUNTIME_DIR else None
 REPORT_SIZE = 32
 # Usage Page 0xFF60, Usage 0x61: the raw HID interface VIA-enabled QMK firmware exposes.
 VIA_SIGNATURE = bytes([0x06, 0x60, 0xFF, 0x09, 0x61])
+# STM32 chips in firmware-update mode (their built-in DFU bootloader). The only kind Taster can flash.
+DFU_VID, DFU_PID = 0x0483, 0xDF11
+FLASH_START = 0x08000000
+UDEV_RULE = "/etc/udev/rules.d/70-taster.rules"
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json"}
@@ -45,6 +54,17 @@ def _read(path, mode="r"):
             return f.read()
     except OSError:
         return None
+
+
+def _usb_attr(sysfs, name):
+    """Read an attribute (e.g. bcdDevice) of the USB device a sysfs node belongs to."""
+    p = os.path.realpath(sysfs)
+    while p.startswith("/sys/devices/") and p != "/sys/devices":
+        v = _read(os.path.join(p, name))
+        if v is not None:
+            return v.strip()
+        p = os.path.dirname(p)
+    return None
 
 
 def list_devices():
@@ -67,6 +87,7 @@ def list_devices():
         except ValueError:
             continue
         node = f"/dev/{name}"
+        bcd = _usb_attr(f"{base}/{name}/device", "bcdDevice")
         label = info.get("HID_NAME", "Unknown keyboard").strip()
         words = label.split()
         if len(words) > 1 and words[0] == words[1]:  # "Keychron Keychron Q3" -> "Keychron Q3"
@@ -78,10 +99,60 @@ def list_devices():
             "name": label,
             "exists": os.path.exists(node),
             "access": os.access(node, os.R_OK | os.W_OK),
+            "version": int(bcd, 16) if bcd else None,  # firmware version, e.g. 0x0107 = v1.7 on Keychron
         })
-    if FAKE:
+    if FAKE and FAKE.info():
         devices.append(FAKE.info())
     return devices
+
+
+def _flash_size(interface):
+    """Size of the flash at 0x08000000 from a DfuSe interface name, e.g. "@Internal Flash  /0x08000000/0128*0002Kg"."""
+    m = re.search(r"/0x0*8000000/([^/@]+)", interface or "", re.I)
+    if not m:
+        return None
+    total = 0
+    for count, size, unit in re.findall(r"(\d+)\*(\d+)([ KMB]?)", m.group(1)):
+        total += int(count) * int(size) * {"K": 1024, "M": 1024 * 1024}.get(unit, 1)
+    return total or None
+
+
+def list_dfu():
+    """Keyboards waiting in firmware-update mode (STM32 DFU bootloader)."""
+    found = []
+    base = "/sys/bus/usb/devices"
+    try:
+        names = sorted(n for n in os.listdir(base) if ":" not in n)
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            vid = int(_read(f"{base}/{name}/idVendor") or "0", 16)
+            pid = int(_read(f"{base}/{name}/idProduct") or "0", 16)
+            bus = int(_read(f"{base}/{name}/busnum") or "0")
+            dev = int(_read(f"{base}/{name}/devnum") or "0")
+        except ValueError:
+            continue
+        if (vid, pid) != (DFU_VID, DFU_PID):
+            continue
+        node = f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+        flash = None
+        try:
+            for iface in sorted(os.listdir(f"{base}/{name}")):
+                if iface.startswith(name + ":"):
+                    flash = flash or _flash_size(_read(f"{base}/{name}/{iface}/interface"))
+        except OSError:
+            pass
+        found.append({"id": name, "name": (_read(f"{base}/{name}/product") or "STM32 bootloader").strip(),
+                      "access": os.access(node, os.R_OK | os.W_OK), "flash": flash})
+    if FAKE and FAKE.dfu_info():
+        found.append(FAKE.dfu_info())
+    return found
+
+
+def rule_has_dfu():
+    """Whether the installed permission rule also covers firmware-update mode."""
+    return bool(FAKE) or "df11" in (_read(UDEV_RULE) or "").lower()
 
 
 class HidError(Exception):
@@ -99,6 +170,8 @@ class Hid:
     def transact(cls, path, packets):
         with cls._lock:
             if FAKE and path == FAKE.PATH:
+                if not FAKE.info():
+                    raise HidError("gone", "Keyboard not found. Is it plugged in?")
                 return [list(FAKE.transact(bytes(_pad(p)))) for p in packets]
             if not path.startswith("/dev/hidraw") or not any(d["path"] == path for d in list_devices()):
                 raise HidError("gone", "Keyboard not found. Is it plugged in?")
@@ -230,6 +303,190 @@ def delete_definition(vid, pid):
             break
 
 
+# ---------------------------------------------------------------- firmware
+
+def load_library():
+    try:
+        with open(LIBRARY) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"keyboards": []}
+
+
+def _usb_strings(data, near):
+    """USB string descriptors (bLength, 0x03, UTF-16LE text) close to the device descriptor."""
+    out = []
+    lo, hi = max(0, near - 1024), near + 1024
+    for m in re.finditer(rb"([\x06-\x7e])\x03((?:[\x20-\x7e]\x00){2,})", data[lo:hi]):
+        if m.group(1)[0] == len(m.group(2)) + 2:
+            text = m.group(2).decode("utf-16-le").strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def analyze_firmware(data):
+    """What a firmware file says about itself. QMK puts the keyboard's USB device descriptor (USB ID and
+    version) and its name strings into every build, so a file can be matched to a keyboard."""
+    if data[:2] == b"PK":  # a .zip with one .bin inside, as some makers ship it
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            bins = [n for n in z.namelist() if n.lower().endswith(".bin") and "__MACOSX" not in n]
+            if len(bins) != 1:
+                raise ValueError("The zip file must contain exactly one .bin firmware file.")
+            data = z.read(bins[0])
+    if len(data) < 1024:
+        raise ValueError("This file is too small to be keyboard firmware.")
+    if len(data) > 2 * 1024 * 1024:
+        raise ValueError("This file is too large to be keyboard firmware.")
+    if data[:1] == b":" or data[:4] == b"\x7fELF":
+        raise ValueError("This is a .hex or .elf file. Taster needs the .bin version of the firmware.")
+    sp, reset = struct.unpack_from("<II", data, 0)
+    # an STM32 program starts with its vector table: stack pointer in RAM, reset address in flash (odd: Thumb code)
+    stm32 = (sp >> 24) in (0x10, 0x20) and (reset >> 24) == 0x08 and bool(reset & 1)
+    descs, pos = {}, None
+    for m in re.finditer(rb"\x12\x01", data):
+        i = m.start()
+        d = data[i:i + 18]
+        if len(d) == 18 and d[2:4] in (b"\x00\x02", b"\x10\x01", b"\x01\x02", b"\x00\x01") \
+                and d[7] in (8, 16, 32, 64) and d[17] == 1:
+            vid, pid, bcd = struct.unpack_from("<HHH", d, 8)
+            descs.setdefault((vid, pid, bcd), i)
+    usb = None
+    if len(descs) == 1:
+        (vid, pid, bcd), pos = next(iter(descs.items()))
+        usb = {"vid": vid, "pid": pid, "version": bcd}
+    sha = hashlib.sha256(data).hexdigest()
+    known = None
+    for kb in load_library().get("keyboards", []):
+        for fw in kb.get("firmware", []):
+            if fw.get("sha256", "").lower() == sha:
+                known = {"keyboard": {k: v for k, v in kb.items() if k != "firmware"}, "firmware": fw}
+    info = {"size": len(data), "sha256": sha, "stm32": stm32, "usb": usb,
+            "names": _usb_strings(data, pos) if pos is not None else [], "known": known}
+    return data, info
+
+
+class Flasher:
+    """Runs dfu-util in the background and keeps its progress for the page to poll."""
+    lock = threading.Lock()
+    data = None       # the firmware file the page last checked
+    info = None
+    proc = None
+    tmp = None
+    state = {"state": "idle"}
+
+    @classmethod
+    def load(cls, raw):
+        with cls.lock:
+            if cls.state.get("state") == "running":
+                raise ValueError("A firmware install is running.")
+            cls.data, cls.info = analyze_firmware(raw)
+            cls.state = {"state": "idle"}
+            return cls.info
+
+    @classmethod
+    def start(cls, sha):
+        with cls.lock:
+            if cls.state.get("state") == "running":
+                raise ValueError("A firmware install is already running.")
+            if not cls.data or cls.info["sha256"] != sha:
+                raise ValueError("Choose the firmware file again.")
+            dfu = list_dfu()
+            if not dfu:
+                raise ValueError("No keyboard is in firmware-update mode.")
+            if len(dfu) > 1:
+                raise ValueError("More than one device is in firmware-update mode. Unplug the others first.")
+            if not dfu[0]["access"]:
+                raise ValueError("Taster has no permission to talk to the keyboard in update mode. "
+                                 "Install the current permission rule (see the Prepare step).")
+            if dfu[0]["flash"] and len(cls.data) > dfu[0]["flash"]:
+                raise ValueError(f"The file ({len(cls.data)} bytes) is larger than the keyboard's memory "
+                                 f"({dfu[0]['flash']} bytes). It is not for this keyboard.")
+            if FAKE and FAKE.dfu_info():
+                exe = None
+            else:
+                exe = shutil.which("dfu-util")
+                if not exe:
+                    raise ValueError("dfu-util is not installed. Install it with: sudo apt install dfu-util")
+            fd, cls.tmp = tempfile.mkstemp(prefix="taster-firmware-", suffix=".bin", dir=RUNTIME_DIR or None)
+            with os.fdopen(fd, "wb") as f:
+                f.write(cls.data)
+            if exe:
+                cmd = [exe, "-a", "0", "-d", f"{DFU_VID:04x}:{DFU_PID:04x}",
+                       "-s", f"0x{FLASH_START:08x}:leave", "-D", cls.tmp]
+            else:
+                cmd = FAKE.dfu_util_cmd(cls.tmp)
+            cls.state = {"state": "running", "phase": "start", "percent": 0, "log": ""}
+            cls.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, env=dict(os.environ, LC_ALL="C"))
+            threading.Thread(target=cls._run, args=(cls.proc, cls.data), daemon=True).start()
+            return dict(cls.state)
+
+    @classmethod
+    def _run(cls, proc, data):
+        log, pending = "", b""
+        timer = threading.Timer(180, proc.kill)  # a flash takes seconds; never hang forever
+        timer.start()
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                pending += chunk
+                *parts, pending = re.split(rb"[\r\n]", pending)
+                for part in parts:
+                    line = part.decode("utf-8", "replace").rstrip()
+                    m = re.match(r"^\s*(Erase|Download)\s*\[[= ]*\]\s*(\d+)%", line)
+                    with cls.lock:
+                        if m:
+                            phase, pct = m.group(1).lower(), int(m.group(2))
+                            # erasing is about a third of the time, writing the rest
+                            overall = pct * 0.3 if phase == "erase" else 30 + pct * 0.7
+                            cls.state.update(phase=phase, percent=max(cls.state["percent"], round(overall)))
+                        elif line:
+                            log += line + "\n"
+                            cls.state["log"] = log[-8000:]
+            code = proc.wait()
+        finally:
+            timer.cancel()
+            proc.stdout.close()
+            cls._cleanup()
+        ok = "File downloaded successfully" in log or (code == 0 and "Download done" in log)
+        with cls.lock:
+            if ok:
+                cls.state.update(state="done", percent=100, message="")
+            else:
+                cls.state.update(state="failed", message=cls._explain(log, code))
+        if ok and FAKE and FAKE.dfu_info():
+            FAKE.flashed(data)
+
+    @staticmethod
+    def _explain(log, code):
+        if "No DFU capable USB device" in log:
+            return "dfu-util could not find the keyboard in update mode. Is it still plugged in?"
+        if "LIBUSB_ERROR_ACCESS" in log or "Cannot open DFU device" in log:
+            return "No permission to talk to the keyboard in update mode. Install the current permission rule."
+        if "More than one DFU capable USB device" in log:
+            return "More than one device is in firmware-update mode. Unplug the others and try again."
+        if code is not None and code < 0:
+            return "dfu-util was stopped because it took too long."
+        return "The install did not finish. Nothing is lost: try again (see Details for dfu-util's output)."
+
+    @classmethod
+    def _cleanup(cls):
+        if cls.tmp:
+            try:
+                os.remove(cls.tmp)
+            except OSError:
+                pass
+            cls.tmp = None
+
+    @classmethod
+    def status(cls):
+        with cls.lock:
+            return dict(cls.state)
+
+
 # ---------------------------------------------------------------- web server
 
 class Server(ThreadingHTTPServer):
@@ -337,7 +594,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- API
     def api_get_devices(self, q):
-        self._json({"version": VERSION, "devices": list_devices()})
+        self._json({"version": VERSION, "devices": list_devices(), "dfu": list_dfu(),
+                    "dfuUtil": bool(FAKE) or bool(shutil.which("dfu-util")), "ruleDfu": rule_has_dfu()})
+
+    def api_get_firmware_library(self, q):
+        self._json(load_library())
+
+    def api_post_firmware(self, q):
+        try:
+            self._json(Flasher.load(self._body()))
+        except zipfile.BadZipFile:
+            raise ValueError("The zip file is damaged.")
+
+    def api_post_firmware_flash(self, q):
+        self._json(Flasher.start(str(json.loads(self._body())["sha256"])))
+
+    def api_get_firmware_flash(self, q):
+        self._json(Flasher.status())
 
     def api_post_hid(self, q):
         req = json.loads(self._body())
@@ -462,6 +735,9 @@ def serve():
             os.remove(RUNTIME_FILE)
         for path in list(Hid._open):
             Hid._close(path)
+        if Flasher.proc and Flasher.proc.poll() is None:
+            Flasher.proc.wait(timeout=60)  # never cut off a running flash
+        Flasher._cleanup()
 
 
 FAKE = None

@@ -1,0 +1,21 @@
+{
+  "about": "Firmware Taster knows. Only links and checksums: the files themselves come from the keyboard maker. Every checksum here was taken from the real file. 'usb' is vendorId:productId in normal mode; 'downloadHint', 'resetButton' and 'factoryReset' are shown in the Firmware tab.",
+  "keyboards": [
+    {
+      "usb": "3434:0121",
+      "name": "Keychron Q3 ANSI Knob",
+      "download": "https://www.keychron.com/pages/firmware-and-json-files-of-the-keychron-qmk-keyboards",
+      "downloadHint": "On Keychron's page, find the Q3 and download the firmware for the ANSI knob version.",
+      "resetButton": "Pull off the space bar keycap. The reset button is a small button on the circuit board, to the left of the space bar switch.",
+      "factoryReset": "Hold Fn + J + Z for 4 seconds.",
+      "firmware": [
+        {
+          "version": "1.7",
+          "file": "q3_us_knob_v1.7.bin",
+          "size": 48284,
+          "sha256": "473ea336a92a1ec7276987224f5191fde1cd1f19ea5115c7f6468c8e2a1d255b"
+        }
+      ]
+    }
+  ]
+}

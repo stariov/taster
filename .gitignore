@@ -11,9 +11,11 @@
 !/70-taster.rules
 !/taster/
 !/tests/
+!/docs/
 
 /taster/*
 !/taster/taster.py
+!/taster/firmware.json
 !/taster/definitions/
 !/taster/web/
 
@@ -28,6 +30,9 @@
 
 /tests/*
 !/tests/*.py
+
+/docs/*
+!/docs/screenshot.webp
 
 # Safety net: never commit these, even inside allowed folders.
 __pycache__/
