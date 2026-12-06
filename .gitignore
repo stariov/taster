@@ -32,7 +32,7 @@
 !/tests/*.py
 
 /docs/*
-!/docs/screenshot.webp
+!/docs/demo.gif
 
 # Safety net: never commit these, even inside allowed folders.
 __pycache__/

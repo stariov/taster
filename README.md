@@ -4,7 +4,7 @@ A keyboard configurator for Linux, for keyboards with VIA-compatible firmware (Q
 Keychron Q3. It does what the VIA web app does, but runs on your own computer and needs nothing
 besides Python 3 and a browser.
 
-![Taster's Keymap tab: a Keychron Q3 drawn as clickable keys, with the key picker below](docs/screenshot.webp)
+![Taster in use: Caps Lock becomes Ctrl, lighting presets are tried and saved, then a firmware update runs from choosing the file to restoring the settings](docs/demo.gif)
 
 - **Keymap:** change what every key does, on every layer, including the knob (press, turn left,
   turn right). Shortcuts like Ctrl+C, tap-or-hold keys, layer keys, media and mouse keys. Ctrl+Z undoes.
